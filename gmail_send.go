@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/smtp"
 	"strings"
+	"time"
 
 	"github.com/rohanthewiz/serr"
 )
@@ -25,6 +26,30 @@ var smtpServer = "smtp.gmail.com:465"
 // can be trusted without turning verification off.
 var rootCAs *x509.CertPool
 
+// Time limits on one GmailSend call. Before v1.0.2 there were none: a Gmail
+// connection that stalled (a dropped route, a half open socket, a server that
+// stops answering) blocked the caller forever, and the socket stayed open.
+//
+//	call start                                     start+sendTimeout
+//	|---- dial + TLS handshake ----|                               |
+//	|<--- at most dialTimeout ---->|                               |
+//	|<-------- greeting, EHLO, AUTH, MAIL, RCPT, DATA, QUIT ------>|
+//	                         every read and write fails once the
+//	                         deadline passes, and GmailSend returns
+//
+// dialTimeout bounds the TCP connect and the TLS handshake together.
+// sendTimeout is one deadline for the whole call, dial included, rather than a
+// timeout per command, so the worst case wait is a known number however many
+// recipients there are. Both are generous: they exist to end a stall, not to
+// fail a slow but working send. The messages sent are small HTML bodies,
+// which Gmail normally accepts in a second or two.
+//
+// Like smtpServer, they are vars only so tests can shorten them.
+var (
+	dialTimeout = 30 * time.Second
+	sendTimeout = 2 * time.Minute
+)
+
 // Send HTML email via your Gmail account
 // From Address will always be the Gmail Account email
 func GmailSend(cfg GSMTPConfig) (err error) {
@@ -32,6 +57,10 @@ func GmailSend(cfg GSMTPConfig) (err error) {
 	rpl := strings.NewReplacer("\r\n", "", "\r", "", "\n", "", "%0a", "", "%0d", "")
 
 	host, _, _ := net.SplitHostPort(servername)
+
+	// Fixed once, before the dial, so the dial and every SMTP command after it
+	// share the same end point.
+	deadline := time.Now().Add(sendTimeout)
 
 	// The server certificate is verified: it must chain to a trusted root and
 	// be issued for host. v1.0.0 set InsecureSkipVerify here, which accepted
@@ -46,9 +75,32 @@ func GmailSend(cfg GSMTPConfig) (err error) {
 	// Here is the key, you need to call tls.Dial instead of smtp.Dial
 	// for smtp servers running on 465 that require a TLS connection
 	// from the very beginning (no starttls)
-	conn, err := tls.Dial("tcp", servername, tlsconfig)
+	//
+	// DialWithDialer applies the dialer's limits to the TCP connect and the TLS
+	// handshake as a whole. The dialer stops at whichever comes first:
+	// Timeout from now, or Deadline (the overall deadline).
+	// (DialWithDialer, not the newer tls.Dialer, keeps this building with the
+	// old Go versions go.mod still allows.)
+	dialer := &net.Dialer{Timeout: dialTimeout, Deadline: deadline}
+	conn, err := tls.DialWithDialer(dialer, "tcp", servername, tlsconfig)
 	if err != nil {
 		return serr.Wrap(err, "Error dialing mail server", "mailServer", servername)
+	}
+
+	// Close the connection on every return. Before v1.0.2 most errors after
+	// the dial (from Mail, Data, Write or Quit, or an Auth that failed on I/O
+	// rather than a refusal) returned with the socket still open. net/smtp
+	// closes it itself only for a refused greeting or AUTH. On the success
+	// path Quit has already closed it, and this second Close just returns an
+	// error that is ignored.
+	defer conn.Close()
+
+	// The dialer's limits stop applying once the handshake is done. This
+	// deadline covers everything the SMTP client reads and writes from here
+	// on: once it passes, the blocked read or write fails with a timeout and
+	// that error is returned below like any other.
+	if err = conn.SetDeadline(deadline); err != nil {
+		return serr.Wrap(err, "Error setting the mail server connection deadline")
 	}
 
 	// TODO - Wrap and return all error below

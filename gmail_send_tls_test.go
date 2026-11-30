@@ -71,20 +71,44 @@ func newTestCert(t *testing.T, ips []net.IP, dnsNames []string) (tls.Certificate
 type fakeSMTP struct {
 	addr         string
 	done         chan struct{}
-	handshakeErr error    // set when the TLS handshake failed
-	auth         string   // the AUTH command line, "" if none arrived
-	rcpts        []string // RCPT command lines, in order
-	data         string   // message text between DATA and the closing "."
+	script       fakeScript // read-only once serving starts
+	handshakeErr error      // set when the TLS handshake failed
+	auth         string     // the AUTH command line, "" if none arrived
+	rcpts        []string   // RCPT command lines, in order
+	data         string     // message text between DATA and the closing "."
+	endErr       error      // the read error that ended the session; nil after QUIT
+}
+
+// fakeScript bends the fake server's otherwise successful exchange, for the
+// timeout and connection cleanup tests (gmail_send_timeout_test.go). The zero
+// value plays the normal exchange.
+type fakeScript struct {
+	// stallAt names the point where the server goes silent: it stops
+	// replying but keeps reading, so the client is left waiting on an open
+	// connection. "GREETING" stalls before the 220, "DATAEND" after the
+	// message's closing ".", and any other value after reading that verb.
+	stallAt string
+	// reject maps a verb to the reply sent in place of the normal one.
+	reject map[string]string
+	// idle is how long the server waits on the client before giving up;
+	// 0 means 10s. A session that ends at this deadline, rather than at a
+	// read error the client caused, shows the client left its socket open.
+	idle time.Duration
 }
 
 func startFakeSMTP(t *testing.T, cert tls.Certificate) *fakeSMTP {
+	t.Helper()
+	return startFakeSMTPScript(t, cert, fakeScript{})
+}
+
+func startFakeSMTPScript(t *testing.T, cert tls.Certificate, script fakeScript) *fakeSMTP {
 	t.Helper()
 
 	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{cert}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := &fakeSMTP{addr: ln.Addr().String(), done: make(chan struct{})}
+	s := &fakeSMTP{addr: ln.Addr().String(), done: make(chan struct{}), script: script}
 
 	go func() {
 		defer close(s.done)
@@ -96,7 +120,11 @@ func startFakeSMTP(t *testing.T, cert tls.Certificate) *fakeSMTP {
 		}
 		defer conn.Close()
 		// A stuck client must fail the test, not hang it
-		_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+		idle := s.script.idle
+		if idle == 0 {
+			idle = 10 * time.Second
+		}
+		_ = conn.SetDeadline(time.Now().Add(idle))
 
 		// Handshake explicitly so a client that rejects the certificate is
 		// recorded here, before any SMTP traffic could happen.
@@ -116,14 +144,28 @@ func (s *fakeSMTP) serve(conn net.Conn) {
 	r := bufio.NewReader(conn)
 	reply := func(line string) { fmt.Fprintf(conn, "%s\r\n", line) }
 
+	if s.script.stallAt == "GREETING" {
+		s.drain(r)
+		return
+	}
 	reply("220 fake.test ESMTP")
 	for {
 		line, err := r.ReadString('\n')
 		if err != nil {
+			s.endErr = err
 			return
 		}
 		line = strings.TrimRight(line, "\r\n")
 		verb := strings.ToUpper(strings.SplitN(line, " ", 2)[0])
+
+		if verb == s.script.stallAt {
+			s.drain(r)
+			return
+		}
+		if rej, ok := s.script.reject[verb]; ok {
+			reply(rej)
+			continue
+		}
 
 		switch verb {
 		case "EHLO":
@@ -144,6 +186,7 @@ func (s *fakeSMTP) serve(conn net.Conn) {
 			for {
 				l, err := r.ReadString('\n')
 				if err != nil {
+					s.endErr = err
 					return
 				}
 				if l == ".\r\n" {
@@ -152,12 +195,28 @@ func (s *fakeSMTP) serve(conn net.Conn) {
 				b.WriteString(l)
 			}
 			s.data = b.String()
+			if s.script.stallAt == "DATAEND" {
+				s.drain(r)
+				return
+			}
 			reply("250 OK queued")
 		case "QUIT":
 			reply("221 Bye")
 			return
 		default:
 			reply("502 Command not implemented")
+		}
+	}
+}
+
+// drain is the silent server: it reads and discards whatever the client
+// sends, never replying, until the connection ends. How it ended is kept in
+// endErr: a timeout means the client never closed its side.
+func (s *fakeSMTP) drain(r *bufio.Reader) {
+	for {
+		if _, err := r.ReadString('\n'); err != nil {
+			s.endErr = err
+			return
 		}
 	}
 }

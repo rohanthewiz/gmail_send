@@ -30,3 +30,9 @@ func main() {
     }
 }
 ```
+
+## Behavior
+
+- **Verified TLS.** The connection to `smtp.gmail.com:465` is TLS from the first byte, and Gmail's certificate is checked against the system's root certificates (since v1.0.1). Your app password is only sent to the real Gmail.
+- **Time limits.** Connecting and the TLS handshake must finish within 30 seconds, and the whole call within 2 minutes (since v1.0.2). A stalled connection returns a timeout error instead of blocking the caller forever.
+- **No leaked connections.** The connection is closed on every return, error or not (since v1.0.2).
