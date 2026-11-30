@@ -80,8 +80,8 @@ type fakeSMTP struct {
 }
 
 // fakeScript bends the fake server's otherwise successful exchange, for the
-// timeout and connection cleanup tests (gmail_send_timeout_test.go). The zero
-// value plays the normal exchange.
+// timeout, connection cleanup and rejection tests (gmail_send_timeout_test.go,
+// gmail_send_reject_test.go). The zero value plays the normal exchange.
 type fakeScript struct {
 	// stallAt names the point where the server goes silent: it stops
 	// replying but keeps reading, so the client is left waiting on an open
@@ -89,6 +89,9 @@ type fakeScript struct {
 	// message's closing ".", and any other value after reading that verb.
 	stallAt string
 	// reject maps a verb to the reply sent in place of the normal one.
+	// "DATAEND", as in stallAt, is the reply to the message's closing ".":
+	// the server takes the whole message and then refuses it, the way Gmail
+	// reports a message it will not deliver (size, policy, spam).
 	reject map[string]string
 	// idle is how long the server waits on the client before giving up;
 	// 0 means 10s. A session that ends at this deadline, rather than at a
@@ -198,6 +201,12 @@ func (s *fakeSMTP) serve(conn net.Conn) {
 			if s.script.stallAt == "DATAEND" {
 				s.drain(r)
 				return
+			}
+			// The session goes on after a refusal, so a client that
+			// ignores it can still QUIT cleanly
+			if rej, ok := s.script.reject["DATAEND"]; ok {
+				reply(rej)
+				continue
 			}
 			reply("250 OK queued")
 		case "QUIT":

@@ -167,10 +167,19 @@ func GmailSend(cfg GSMTPConfig) (err error) {
 		return serr.Wrap(err, "Error writing email message to server")
 	}
 
-	err = w.Close()
-	if err != nil {
-		log.Println("Error closing email message writer", err)
-		// allow to fall through
+	// Close sends the closing "." and reads the server's verdict on the
+	// message: 250 means accepted, any other reply means it was not.
+	// Gmail refuses here, after the whole message has arrived, for things it
+	// can only judge from the content (size, policy, spam), and a timeout
+	// waiting for the verdict also lands here. Either way the message is not
+	// known to be delivered, so this is the send's result and is returned.
+	// Up to v1.0.2 it was only logged and the call fell through to QUIT, which
+	// a server still answers after a refusal, so a refused message returned
+	// nil and the caller believed it was sent.
+	// No QUIT is attempted on this path: the deferred conn.Close ends the
+	// session, as on every other error return.
+	if err = w.Close(); err != nil {
+		return serr.Wrap(err, "Mail server did not accept the message")
 	}
 
 	err = cl.Quit()
