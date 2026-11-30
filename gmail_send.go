@@ -2,6 +2,7 @@ package gmail_send
 
 import (
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"fmt"
 	"log"
@@ -12,17 +13,34 @@ import (
 	"github.com/rohanthewiz/serr"
 )
 
+// smtpServer is Gmail's SMTP submission endpoint. 465 is the TLS only port
+// (TLS from the first byte, no STARTTLS upgrade).
+// It is a var, not a const, only so tests can aim GmailSend at a local fake
+// server; nothing outside this package can change it.
+var smtpServer = "smtp.gmail.com:465"
+
+// rootCAs, when non-nil, replaces the system root certificates used to verify
+// the server. It stays nil in normal use, so Gmail's certificate is checked
+// against the OS trust store. Tests set it so a throwaway test certificate
+// can be trusted without turning verification off.
+var rootCAs *x509.CertPool
+
 // Send HTML email via your Gmail account
 // From Address will always be the Gmail Account email
 func GmailSend(cfg GSMTPConfig) (err error) {
-	const servername = "smtp.gmail.com:465" // 465 is the TLS only port
+	servername := smtpServer
 	rpl := strings.NewReplacer("\r\n", "", "\r", "", "\n", "", "%0a", "", "%0d", "")
 
 	host, _, _ := net.SplitHostPort(servername)
 
-	tlsconfig := &tls.Config {
-		InsecureSkipVerify: true,
+	// The server certificate is verified: it must chain to a trusted root and
+	// be issued for host. v1.0.0 set InsecureSkipVerify here, which accepted
+	// any certificate, so anyone on the network path could pose as Gmail and
+	// read the app password sent by AUTH PLAIN below, along with every message.
+	// Go's client defaults (TLS 1.2 minimum, modern cipher suites) apply.
+	tlsconfig := &tls.Config{
 		ServerName: host,
+		RootCAs:    rootCAs, // nil means the system roots
 	}
 
 	// Here is the key, you need to call tls.Dial instead of smtp.Dial
